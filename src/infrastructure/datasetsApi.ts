@@ -1,9 +1,17 @@
 interface UploadResult {
+    dataset_id: string
     filename: string
     size_bytes: number | null
     rows: number
     nodes: number
     edges: number
+}
+
+const datasetIds = new Map<string, string>()
+const pendingRegistrations = new Map<string, Promise<string>>()
+
+function datasetKey(file: File, hasHeader: boolean) {
+    return `${file.name}\u0000${file.size}\u0000${file.lastModified}\u0000${hasHeader}`
 }
 
 export interface ProteinDetails {
@@ -43,11 +51,7 @@ export interface ProteinComparisonMst {
 }
 
 async function requestProteinAnalysis<T>(endpoint: string, file: File, hasHeader: boolean, signal: AbortSignal, fields: Record<string, string> = {}): Promise<T> {
-    const body = new FormData()
-    body.append('file', file)
-    body.append('has_header', String(hasHeader))
-    for (const [key, value] of Object.entries(fields)) body.append(key, value)
-    const response = await fetch(`/api/datasets/${endpoint}`, { method: 'POST', body, signal })
+    const response = await postDatasetRequest(endpoint, file, hasHeader, fields, signal)
     if (!response.ok) {
         let message = `No se pudo consultar el dataset (HTTP ${response.status}).`
         try {
@@ -57,6 +61,40 @@ async function requestProteinAnalysis<T>(endpoint: string, file: File, hasHeader
         throw new Error(message)
     }
     return response.json()
+}
+
+async function ensureDatasetId(file: File, hasHeader: boolean): Promise<string> {
+    const key = datasetKey(file, hasHeader)
+    const existing = datasetIds.get(key)
+    if (existing) return existing
+    const pending = pendingRegistrations.get(key)
+    if (pending) return pending
+    const registration = uploadDataset(file, hasHeader).then(result => result.dataset_id).finally(() => pendingRegistrations.delete(key))
+    pendingRegistrations.set(key, registration)
+    return registration
+}
+
+async function postDatasetRequest(endpoint: string, file: File, hasHeader: boolean, fields: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+    const key = datasetKey(file, hasHeader)
+    let datasetId = await ensureDatasetId(file, hasHeader)
+    const send = (id: string) => {
+        const body = new FormData()
+        body.append('dataset_id', id)
+        for (const [field, value] of Object.entries(fields)) body.append(field, value)
+        return fetch(`/api/datasets/${endpoint}`, { method: 'POST', body, signal })
+    }
+    let response = await send(datasetId)
+    // Azure may recycle the worker or evict the bounded cache. Re-register once and retry.
+    if (response.status === 410 && !signal?.aborted) {
+        const refreshedId = datasetIds.get(key)
+        if (refreshedId && refreshedId !== datasetId) datasetId = refreshedId
+        else {
+            datasetIds.delete(key)
+            datasetId = await ensureDatasetId(file, hasHeader)
+        }
+        response = await send(datasetId)
+    }
+    return response
 }
 
 export function requestDatasetProteins(file: File, hasHeader: boolean, signal: AbortSignal) {
@@ -124,17 +162,10 @@ export async function requestComparisonSubgraph(
     viewMode: 'comparison' | 'expanded' | 'mst',
     signal: AbortSignal,
 ): Promise<ComparisonSubgraphResult> {
-    const body = new FormData()
-    body.append('file', file)
-    body.append('has_header', String(hasHeader))
-    body.append('protein_a', proteinA)
-    body.append('protein_b', proteinB)
-    body.append('distance', String(distance))
-    body.append('node_limit', String(nodeLimit))
-    body.append('interactive', String(interactive))
-    body.append('view_mode', viewMode)
-
-    const response = await fetch('/api/datasets/compare-subgraph', { method: 'POST', body, signal })
+    const response = await postDatasetRequest('compare-subgraph', file, hasHeader, {
+        protein_a: proteinA, protein_b: proteinB, distance: String(distance),
+        node_limit: String(nodeLimit), interactive: String(interactive), view_mode: viewMode,
+    }, signal)
     if (!response.ok) {
         let message = `No se pudo generar el subgrafo conjunto (HTTP ${response.status}).`
         try {
@@ -153,13 +184,7 @@ export async function requestProteinComparison(
     proteinB: string,
     signal: AbortSignal,
 ): Promise<ProteinComparisonResult> {
-    const body = new FormData()
-    body.append('file', file)
-    body.append('has_header', String(hasHeader))
-    body.append('protein_a', proteinA)
-    body.append('protein_b', proteinB)
-
-    const response = await fetch('/api/datasets/compare', { method: 'POST', body, signal })
+    const response = await postDatasetRequest('compare', file, hasHeader, { protein_a: proteinA, protein_b: proteinB }, signal)
     if (!response.ok) {
         let message = `No se pudieron comparar las proteínas (HTTP ${response.status}).`
         try {
@@ -183,18 +208,13 @@ export async function requestDatasetShortestPath(
     globalScope = false,
     visibleGraph?: GraphSnapshot,
 ): Promise<ShortestPathResult> {
-    const body = new FormData()
-    body.append('global_scope', String(globalScope))
-    if (!globalScope && visibleGraph) body.append('visible_graph', JSON.stringify(visibleGraph))
-    if (selectionSeed !== undefined) body.append('selection_seed', String(selectionSeed))
-    body.append('file', file)
-    body.append('has_header', String(hasHeader))
-    body.append('origin', origin)
-    body.append('destination', destination)
-    body.append('node_limit', String(nodeLimit))
-    body.append('interactive', String(interactive))
-
-    const response = await fetch('/api/datasets/shortest-path', { method: 'POST', body, signal })
+    const fields: Record<string, string> = {
+        global_scope: String(globalScope), origin, destination,
+        node_limit: String(nodeLimit), interactive: String(interactive),
+    }
+    if (!globalScope && visibleGraph) fields.visible_graph = JSON.stringify(visibleGraph)
+    if (selectionSeed !== undefined) fields.selection_seed = String(selectionSeed)
+    const response = await postDatasetRequest('shortest-path', file, hasHeader, fields, signal)
     if (!response.ok) {
         let message = `No se pudo encontrar el camino (HTTP ${response.status}).`
         try {
@@ -214,14 +234,9 @@ export async function requestDatasetGraph(
     signal: AbortSignal,
     selectionSeed?: number,
 ): Promise<GraphResponse> {
-    const body = new FormData()
-    if (selectionSeed !== undefined) body.append('selection_seed', String(selectionSeed))
-    body.append('file', file)
-    body.append('has_header', String(hasHeader))
-    body.append('node_limit', String(nodeLimit))
-    body.append('interactive', String(interactive))
-
-    const response = await fetch('/api/datasets/graph', { method: 'POST', body, signal })
+    const fields: Record<string, string> = { node_limit: String(nodeLimit), interactive: String(interactive) }
+    if (selectionSeed !== undefined) fields.selection_seed = String(selectionSeed)
+    const response = await postDatasetRequest('graph', file, hasHeader, fields, signal)
     if (!response.ok) {
         throw new Error(`No se pudo generar el grafo (HTTP ${response.status}).`)
     }
@@ -243,17 +258,13 @@ export async function requestDatasetSubgraph(
     visibleGraph?: GraphSnapshot,
     globalScope = false,
 ): Promise<GraphResponse> {
-    const body = new FormData()
-    body.append('global_scope', String(globalScope))
-    if (!globalScope && visibleGraph) body.append('visible_graph', JSON.stringify(visibleGraph))
-    if (selectionSeed !== undefined) body.append('selection_seed', String(selectionSeed))
-    body.append('file', file)
-    body.append('has_header', String(hasHeader))
-    body.append('protein_id', proteinId)
-    body.append('distance', String(distance))
-    body.append('include_details', 'true')
-    body.append('node_limit', String(nodeLimit))
-    body.append('interactive', String(interactive))
+    const fields: Record<string, string> = {
+        global_scope: String(globalScope), protein_id: proteinId,
+        distance: String(distance), include_details: 'true',
+        node_limit: String(nodeLimit), interactive: String(interactive),
+    }
+    if (!globalScope && visibleGraph) fields.visible_graph = JSON.stringify(visibleGraph)
+    if (selectionSeed !== undefined) fields.selection_seed = String(selectionSeed)
 
     const requestController = new AbortController()
     let timedOut = false
@@ -265,7 +276,7 @@ export async function requestDatasetSubgraph(
     signal.addEventListener('abort', abortRequest, { once: true })
 
     try {
-        const response = await fetch('/api/datasets/subgraph', { method: 'POST', body, signal: requestController.signal })
+        const response = await postDatasetRequest('subgraph', file, hasHeader, fields, requestController.signal)
         if (!response.ok) {
             let message = `No se pudo generar el subgrafo (HTTP ${response.status}).`
             try {
@@ -305,7 +316,9 @@ export async function uploadDataset(file: File, hasHeader: boolean): Promise<Upl
         throw new Error(`La carga falló (HTTP ${response.status}).`)
     }
 
-    return response.json()
+    const result = await response.json() as UploadResult
+    datasetIds.set(datasetKey(file, hasHeader), result.dataset_id)
+    return result
 }
 
 

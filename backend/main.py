@@ -1,5 +1,10 @@
 import csv
 import json
+import time
+from uuid import uuid4
+from threading import RLock
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from random import Random
 from base64 import b64encode
@@ -17,6 +22,55 @@ from matplotlib.figure import Figure
 from pyvis.network import Network
 
 app = FastAPI(title="Prote-Prote API")
+
+DATASET_CACHE_TTL_SECONDS = 30 * 60
+DATASET_CACHE_MAX_ITEMS = 1
+
+
+@dataclass
+class ParsedDataset:
+    proteins: dict[str, list[str]]
+    edges: dict[tuple[str, str], None]
+    row_count: int
+    component: list[str] | None
+    expires_at: float
+
+
+_dataset_cache: OrderedDict[str, ParsedDataset] = OrderedDict()
+_dataset_cache_lock = RLock()
+
+
+def _cache_dataset(dataset_id: str, proteins: dict[str, list[str]], edges: dict, row_count: int) -> ParsedDataset:
+    dataset = ParsedDataset(proteins, edges, row_count, None, time.monotonic() + DATASET_CACHE_TTL_SECONDS)
+    with _dataset_cache_lock:
+        _dataset_cache[dataset_id] = dataset
+        _dataset_cache.move_to_end(dataset_id)
+        while len(_dataset_cache) > DATASET_CACHE_MAX_ITEMS:
+            _dataset_cache.popitem(last=False)
+    return dataset
+
+
+def dataset_component(dataset: ParsedDataset) -> list[str]:
+    with _dataset_cache_lock:
+        if dataset.component is None:
+            dataset.component = largest_component(dataset.proteins)
+        return dataset.component
+
+
+def resolve_dataset(file: UploadFile | None, has_header: bool | None, dataset_id: str | None) -> tuple[str, ParsedDataset]:
+    if dataset_id:
+        with _dataset_cache_lock:
+            cached = _dataset_cache.get(dataset_id)
+            if cached and cached.expires_at > time.monotonic():
+                cached.expires_at = time.monotonic() + DATASET_CACHE_TTL_SECONDS
+                _dataset_cache.move_to_end(dataset_id)
+                return dataset_id, cached
+            _dataset_cache.pop(dataset_id, None)
+    if file is None:
+        raise HTTPException(status_code=410, detail="La caché del dataset expiró; vuelve a registrarlo.")
+    proteins, edges, row_count = read_dataset(file, has_header)
+    resolved_id = dataset_id or str(uuid4())
+    return resolved_id, _cache_dataset(resolved_id, proteins, edges, row_count)
 
 COMPARISON_COLORS = {
     "protein_a": "#ff941f",
@@ -256,7 +310,10 @@ def protein_details(proteins: dict[str, list[str]], nodes: list[str], component_
 @app.post("/api/datasets")
 def recibir_dataset(file: UploadFile, has_header: Annotated[bool | None, Form()] = None):
     proteins, edges, row_count = read_dataset(file, has_header)
+    dataset_id = str(uuid4())
+    _cache_dataset(dataset_id, proteins, edges, row_count)
     return {
+        "dataset_id": dataset_id,
         "filename": file.filename,
         "size_bytes": file.size,
         "rows": row_count,
@@ -267,12 +324,14 @@ def recibir_dataset(file: UploadFile, has_header: Annotated[bool | None, Form()]
 
 @app.post("/api/datasets/compare")
 def compare_dataset_proteins(
-    file: UploadFile,
-    has_header: Annotated[bool, Form()],
-    protein_a: Annotated[str, Form()],
-    protein_b: Annotated[str, Form()],
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    protein_a: Annotated[str, Form()] = "",
+    protein_b: Annotated[str, Form()] = "",
+    dataset_id: Annotated[str | None, Form()] = None,
 ):
-    proteins, edges, _ = read_dataset(file, has_header)
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins, edges = dataset.proteins, dataset.edges
     started = perf_counter()
     ufds_result = compare_proteins_ufds(proteins, edges, protein_a, protein_b)
     result = compare_proteins_mst(proteins, protein_a, protein_b)
@@ -439,14 +498,16 @@ def render_graph_image(nodes: list[str], edges: list[tuple[str, str]], node_colo
 
 @app.post("/api/datasets/graph")
 def generate_graph(
-    file: UploadFile,
-    has_header: Annotated[bool, Form()],
-    node_limit: Annotated[int, Form(ge=1)],
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    node_limit: Annotated[int, Form(ge=1)] = 1,
     interactive: Annotated[bool, Form()] = True,
     selection_seed: Annotated[int | None, Form()] = None,
+    dataset_id: Annotated[str | None, Form()] = None,
 ):
-    proteins, edges, _ = read_dataset(file, has_header)
-    component = largest_component(proteins)
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins, edges = dataset.proteins, dataset.edges
+    component = dataset_component(dataset)
     nodes = select_graph_nodes(list(proteins) if selection_seed is not None else component, node_limit, selection_seed)
     selected = set(nodes)
     visible_edges = [(source, target) for source, target in edges if source in selected and target in selected]
@@ -561,25 +622,27 @@ def select_neighborhood_nodes(distances: dict[str, int], parents: dict[str, str]
 
 @app.post("/api/datasets/subgraph")
 def generate_subgraph(
-    file: UploadFile,
-    has_header: Annotated[bool, Form()],
-    protein_id: Annotated[str, Form()],
-    distance: Annotated[int, Form(ge=1, le=3)],
-    node_limit: Annotated[int, Form(ge=1)],
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    protein_id: Annotated[str, Form()] = "",
+    distance: Annotated[int, Form(ge=1, le=3)] = 1,
+    node_limit: Annotated[int, Form(ge=1)] = 1,
     interactive: Annotated[bool, Form()] = True,
     include_details: Annotated[bool, Form()] = False,
     selection_seed: Annotated[int | None, Form()] = None,
     global_scope: Annotated[bool, Form()] = False,
     visible_graph: Annotated[str | None, Form()] = None,
+    dataset_id: Annotated[str | None, Form()] = None,
 ):
-    proteins, edges, _ = read_dataset(file, has_header)
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins, edges = dataset.proteins, dataset.edges
     protein_id = protein_id.strip()
     if not protein_id:
         raise HTTPException(status_code=422, detail="Ingresa un identificador de proteína.")
     if protein_id not in proteins:
         raise HTTPException(status_code=404, detail=f"No se encontró la proteína {protein_id} en el dataset.")
 
-    component = largest_component(proteins)
+    component = dataset_component(dataset)
     graph_nodes = list(proteins) if global_scope else select_graph_nodes(list(proteins) if selection_seed is not None else component, node_limit, selection_seed)
     scoped_edges = edges
     traversal = proteins
@@ -991,16 +1054,18 @@ def render_structured_comparison_image(
 
 @app.post("/api/datasets/compare-subgraph")
 def generate_comparison_subgraph(
-    file: UploadFile,
-    has_header: Annotated[bool, Form()],
-    protein_a: Annotated[str, Form()],
-    protein_b: Annotated[str, Form()],
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    protein_a: Annotated[str, Form()] = "",
+    protein_b: Annotated[str, Form()] = "",
     distance: Annotated[int, Form(ge=1, le=3)] = 1,
     node_limit: Annotated[int, Form(ge=2, le=1500)] = 300,
     interactive: Annotated[bool, Form()] = True,
     view_mode: Annotated[str, Form()] = "comparison",
+    dataset_id: Annotated[str | None, Form()] = None,
 ):
-    proteins, edges, _ = read_dataset(file, has_header)
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins, edges = dataset.proteins, dataset.edges
     comparison = compare_proteins(proteins, edges, protein_a, protein_b)
     protein_a = comparison["protein_a"]["id"]
     protein_b = comparison["protein_b"]["id"]
@@ -1074,8 +1139,13 @@ def shortest_path(proteins: dict[str, list[str]], selected: set[str], origin: st
 
 
 @app.post("/api/datasets/proteins")
-def list_proteins(file: UploadFile, has_header: Annotated[bool, Form()]):
-    proteins, _, _ = read_dataset(file, has_header)
+def list_proteins(
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    dataset_id: Annotated[str | None, Form()] = None,
+):
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins = dataset.proteins
     return {"proteins": sorted(proteins)}
 
 
@@ -1198,12 +1268,14 @@ def compare_proteins(
 
 @app.post("/api/datasets/compare-mst")
 def compare_dataset_proteins_mst(
-    file: UploadFile,
-    has_header: Annotated[bool, Form()],
-    protein_a: Annotated[str, Form()],
-    protein_b: Annotated[str, Form()],
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    protein_a: Annotated[str, Form()] = "",
+    protein_b: Annotated[str, Form()] = "",
+    dataset_id: Annotated[str | None, Form()] = None,
 ):
-    proteins, edges, _ = read_dataset(file, has_header)
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins, edges = dataset.proteins, dataset.edges
     result = compare_proteins_mst(proteins, protein_a, protein_b)
     for side in ("a", "b"):
         graph = result[f"graph_{side}"]
@@ -1223,21 +1295,23 @@ def compare_dataset_proteins_mst(
 
 @app.post("/api/datasets/shortest-path")
 def generate_shortest_path(
-    file: UploadFile,
-    has_header: Annotated[bool, Form()],
-    origin: Annotated[str, Form()],
-    destination: Annotated[str, Form()],
-    node_limit: Annotated[int, Form(ge=1)],
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    origin: Annotated[str, Form()] = "",
+    destination: Annotated[str, Form()] = "",
+    node_limit: Annotated[int, Form(ge=1)] = 1,
     interactive: Annotated[bool, Form()] = True,
     selection_seed: Annotated[int | None, Form()] = None,
     global_scope: Annotated[bool, Form()] = False,
     visible_graph: Annotated[str | None, Form()] = None,
+    dataset_id: Annotated[str | None, Form()] = None,
 ):
-    proteins, edges, _ = read_dataset(file, has_header)
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins, edges = dataset.proteins, dataset.edges
     origin, destination = origin.strip(), destination.strip()
     if not origin or not destination:
         raise HTTPException(status_code=422, detail="Ingresa las proteínas de origen y destino.")
-    selected = set(proteins) if global_scope else set(select_graph_nodes(list(proteins) if selection_seed is not None else largest_component(proteins), node_limit, selection_seed))
+    selected = set(proteins) if global_scope else set(select_graph_nodes(list(proteins) if selection_seed is not None else dataset_component(dataset), node_limit, selection_seed))
     traversal = proteins
     if not global_scope and visible_graph is not None:
         graph_nodes, _, traversal = parse_visible_graph(visible_graph, proteins, edges)
@@ -1265,16 +1339,18 @@ def generate_shortest_path(
 
 @app.post("/api/datasets/explore")
 def explore_dataset(
-    file: UploadFile,
-    has_header: Annotated[bool, Form()],
-    protein_id: Annotated[str, Form()],
+    file: UploadFile | None = None,
+    has_header: Annotated[bool | None, Form()] = None,
+    protein_id: Annotated[str, Form()] = "",
     visible_nodes: Annotated[str, Form()] = "[]",
     count: Annotated[int, Form(ge=1, le=20)] = 10,
     visible_neighbors: Annotated[str, Form()] = "[]",
     include_html: Annotated[bool, Form()] = False,
+    dataset_id: Annotated[str | None, Form()] = None,
 ):
     """Read neighbors from the full dataset, independently of any initial sample."""
-    proteins, all_edges, _ = read_dataset(file, has_header)
+    _, dataset = resolve_dataset(file, has_header, dataset_id)
+    proteins, all_edges = dataset.proteins, dataset.edges
     root = protein_id.strip()
     if root not in proteins:
         raise HTTPException(status_code=404, detail=f"No se encontró la proteína {root} en el dataset.")
