@@ -34,7 +34,7 @@ export function useDatasets() {
       }
 
       try {
-        await saveStoredDataset({ dataset, file, hasHeader })
+        await saveStoredDataset({ dataset, file, hasHeader, serverDatasetId: result.dataset_id })
       } catch {
         throw new Error('El archivo se leyó, pero no se pudo guardar en este navegador.')
       }

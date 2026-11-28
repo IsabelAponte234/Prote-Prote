@@ -4,6 +4,7 @@ interface StoredDataset {
   dataset: Dataset
   file: File
   hasHeader: boolean
+  serverDatasetId?: string
   revision?: string
   proteins?: string[]
 }
@@ -52,6 +53,27 @@ export function getStoredDataset(name: string): Promise<StoredDataset | undefine
 
 export async function saveStoredDataset(record: StoredDataset): Promise<void> {
   await runTransaction('readwrite', (store) => store.put({ ...record, revision: crypto.randomUUID(), proteins: undefined }))
+}
+
+export async function saveServerDatasetId(name: string, fileSize: number, lastModified: number, hasHeader: boolean, serverDatasetId: string): Promise<void> {
+  const database = await openDatabase()
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(storeName, 'readwrite')
+      const store = transaction.objectStore(storeName)
+      const request = store.get(name)
+      request.onsuccess = () => {
+        const current = request.result as StoredDataset | undefined
+        if (current && current.file.size === fileSize && current.file.lastModified === lastModified && current.hasHeader === hasHeader) {
+          store.put({ ...current, serverDatasetId })
+        }
+      }
+      transaction.oncomplete = () => resolve()
+      transaction.onabort = () => reject(transaction.error ?? request.error)
+    })
+  } finally {
+    database.close()
+  }
 }
 
 export async function saveDatasetProteins(record: StoredDataset, proteins: string[]): Promise<void> {

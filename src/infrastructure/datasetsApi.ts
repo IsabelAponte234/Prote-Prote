@@ -1,3 +1,5 @@
+import { getStoredDataset, saveServerDatasetId } from './datasetsStorage'
+
 interface UploadResult {
     dataset_id: string
     filename: string
@@ -69,7 +71,23 @@ async function ensureDatasetId(file: File, hasHeader: boolean): Promise<string> 
     if (existing) return existing
     const pending = pendingRegistrations.get(key)
     if (pending) return pending
-    const registration = uploadDataset(file, hasHeader).then(result => result.dataset_id).finally(() => pendingRegistrations.delete(key))
+    try {
+        const stored = await getStoredDataset(file.name)
+        if (stored?.file.size === file.size && stored.file.lastModified === file.lastModified && stored.hasHeader === hasHeader && stored.serverDatasetId) {
+            datasetIds.set(key, stored.serverDatasetId)
+            return stored.serverDatasetId
+        }
+    } catch { /* Si el almacenamiento local falla, registra el archivo de nuevo. */ }
+    return registerDataset(file, hasHeader)
+}
+
+function registerDataset(file: File, hasHeader: boolean): Promise<string> {
+    const key = datasetKey(file, hasHeader)
+    const pending = pendingRegistrations.get(key)
+    if (pending) return pending
+    const registration = uploadDataset(file, hasHeader)
+        .then(result => result.dataset_id)
+        .finally(() => pendingRegistrations.delete(key))
     pendingRegistrations.set(key, registration)
     return registration
 }
@@ -90,7 +108,7 @@ async function postDatasetRequest(endpoint: string, file: File, hasHeader: boole
         if (refreshedId && refreshedId !== datasetId) datasetId = refreshedId
         else {
             datasetIds.delete(key)
-            datasetId = await ensureDatasetId(file, hasHeader)
+            datasetId = await registerDataset(file, hasHeader)
         }
         response = await send(datasetId)
     }
@@ -318,6 +336,9 @@ export async function uploadDataset(file: File, hasHeader: boolean): Promise<Upl
 
     const result = await response.json() as UploadResult
     datasetIds.set(datasetKey(file, hasHeader), result.dataset_id)
+    try {
+        await saveServerDatasetId(file.name, file.size, file.lastModified, hasHeader, result.dataset_id)
+    } catch { /* La caché de IndexedDB es opcional; el dataset sigue disponible en esta sesión. */ }
     return result
 }
 
