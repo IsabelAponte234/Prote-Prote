@@ -12,7 +12,7 @@ from time import perf_counter
 
 import networkx as nx
 from fastapi import FastAPI, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from matplotlib.figure import Figure
 from pyvis.network import Network
 
@@ -1319,3 +1319,21 @@ def explore_dataset(
             raise HTTPException(status_code=422, detail="Inicia un visor nuevo sin nodos previos.")
         result["html"] = render_subgraph_html(added, patch_edges, root, details).body.decode("utf-8")
     return result
+
+
+WEB_DIST = Path(__file__).resolve().parent.parent / "dist"
+
+
+@app.get("/{requested_path:path}", include_in_schema=False)
+def serve_frontend(requested_path: str = ""):
+    if requested_path == "api" or requested_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="No se encontró el endpoint.")
+
+    index_file = WEB_DIST / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=503, detail="La interfaz web todavía no está compilada.")
+
+    requested_file = (WEB_DIST / requested_path).resolve()
+    if requested_file.is_relative_to(WEB_DIST) and requested_file.is_file():
+        return FileResponse(requested_file)
+    return FileResponse(index_file)

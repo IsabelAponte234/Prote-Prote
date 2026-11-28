@@ -19,6 +19,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Build frontend
+        run: |
+          npm ci
+          npm run build
+
       - name: Set up Python version
         uses: actions/setup-python@v5
         with:
@@ -66,6 +77,9 @@ jobs:
           client-id: ${{ secrets.AZUREAPPSERVICE_CLIENTID_D21C4BFB4BF345B095D37C04DF43E150 }}
           tenant-id: ${{ secrets.AZUREAPPSERVICE_TENANTID_15C995C1A34B473AAB64B34C4E468CCB }}
           subscription-id: ${{ secrets.AZUREAPPSERVICE_SUBSCRIPTIONID_C4B9BFE2B5D3417F8CBE97630A89528A }}
+
+      - name: Configure Python startup command
+        run: az webapp config set --resource-group mv001_group --name Prote-Prote --startup-file "python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000"
 
       - name: 'Deploy to Azure Web App'
         uses: azure/webapps-deploy@v3
